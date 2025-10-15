@@ -147,6 +147,7 @@ class QRCode
   getter version : Int32
 
   @common_patterns : Array(Array(Bool?))? = nil
+  @test_buffer : Array(Array(Bool?))? = nil
   @data_cache : Array(Int32)?
   @error_correct_level : Int32
   @data_list : Numeric | Alphanumeric | EightBitByte
@@ -171,7 +172,7 @@ class QRCode
     @error_correct_level = ERROR_CORRECT_LEVEL[level]
     @version = size
     @module_count = @version * 4 + POSITION_PATTERN_LENGTH
-    @modules = Array.new(@module_count, [] of Bool?)
+    @modules = Array.new(@module_count) { Array(Bool?).new(@module_count, nil) }
     @data_list =
       case mode
       when :mode_number
@@ -220,21 +221,33 @@ class QRCode
   #
 
   def to_s(dark : Char = 'x', light : Char = ' ', quiet_zone_size : Int32 = 0)
-    rows = [] of Array(Char)
+    # Calculate final dimensions
+    final_size = @module_count + 2 * quiet_zone_size
 
-    @modules.each do |row|
-      cols = Array.new(quiet_zone_size, light)
-      row.each do |col|
-        cols << (col ? dark : light)
+    # Build string more efficiently using String::Builder
+    String.build do |str|
+      # Top quiet zone
+      quiet_zone_size.times do
+        final_size.times { str << light }
+        str << '\n'
       end
-      rows << cols
-    end
 
-    quiet_zone_size.times do
-      rows.unshift(Array.new(rows.first.size, light))
-      rows << Array.new(rows.first.size, light)
-    end
-    rows.map(&.join("")).join("\n")
+      # Module rows with side quiet zones
+      @modules.each do |row|
+        quiet_zone_size.times { str << light }
+        row.each do |col|
+          str << (col ? dark : light)
+        end
+        quiet_zone_size.times { str << light }
+        str << '\n'
+      end
+
+      # Bottom quiet zone
+      quiet_zone_size.times do
+        final_size.times { str << light }
+        str << '\n' unless str.bytesize == 0
+      end
+    end.chomp
   end
 
   # Public overide as default inspect is very verbose
@@ -272,19 +285,32 @@ class QRCode
   end
 
   private def prepare_common_patterns
-    @modules.map! { Array(Bool?).new(@module_count, nil) }
-
     place_position_probe_pattern(0, 0)
     place_position_probe_pattern(@module_count - 7, 0)
     place_position_probe_pattern(0, @module_count - 7)
     place_position_adjust_pattern
     place_timing_pattern
 
+    # Save common patterns and allocate test buffer
     @common_patterns = @modules.map(&.clone)
+    @test_buffer = @modules.map { |row| row.clone }
   end
 
   private def make_impl(test, mask_pattern) # :nodoc:
-    @modules = @common_patterns.not_nil!.map(&.clone)
+    # Use pre-allocated test buffer for test runs to avoid allocations
+    if test
+      target = @test_buffer.not_nil!
+      common = @common_patterns.not_nil!
+      # Fast copy: reuse existing arrays instead of allocating new ones
+      target.size.times do |i|
+        target[i].size.times do |j|
+          target[i][j] = common[i][j]
+        end
+      end
+      @modules = target
+    else
+      @modules = @common_patterns.not_nil!.map(&.clone)
+    end
 
     place_format_info(test, mask_pattern)
     place_version_info(test) if @version >= 7
@@ -472,8 +498,9 @@ class QRCode
     offset = 0
     max_dc_count = 0
     max_ec_count = 0
-    dcdata = Array.new(rs_blocks.size, [] of Int32)
-    ecdata = Array.new(rs_blocks.size, [] of Int32)
+    # Pre-allocate arrays properly
+    dcdata = Array(Array(Int32)).new(rs_blocks.size)
+    ecdata = Array(Array(Int32)).new(rs_blocks.size)
 
     rs_blocks.each_with_index do |rs_block, r|
       dc_count = rs_block.data_count
@@ -481,46 +508,46 @@ class QRCode
       max_dc_count = [max_dc_count, dc_count].max
       max_ec_count = [max_ec_count, ec_count].max
 
-      dcdata_block = Array.new(dc_count, 0)
-      dcdata_block.size.times do |i|
-        dcdata_block[i] = 0xff & buffer.buffer[i + offset]
+      # Directly populate array instead of creating and then copying
+      dcdata_block = Array(Int32).new(dc_count) do |i|
+        0xff & buffer.buffer[i + offset]
       end
-      dcdata[r] = dcdata_block
+      dcdata << dcdata_block
 
       offset = offset + dc_count
       rs_poly = Utilities.get_error_correct_polynomial(ec_count)
       raw_poly = Polynomial.new(dcdata[r], rs_poly.get_length - 1)
       mod_poly = raw_poly.mod(rs_poly)
 
-      ecdata_block = Array.new(rs_poly.get_length - 1, 0)
-      ecdata_block.size.times do |i|
-        mod_index = i + mod_poly.get_length - ecdata_block.size
-        ecdata_block[i] = mod_index >= 0 ? mod_poly.get(mod_index) : 0
+      # Directly populate array instead of creating and then copying
+      ecdata_block = Array(Int32).new(rs_poly.get_length - 1) do |i|
+        mod_index = i + mod_poly.get_length - (rs_poly.get_length - 1)
+        mod_index >= 0 ? mod_poly.get(mod_index) : 0
       end
-      ecdata[r] = ecdata_block
+      ecdata << ecdata_block
     end
 
     total_code_count = rs_blocks.reduce(0) do |sum, rs_block|
       sum + rs_block.total_count
     end
 
-    data = Array.new(total_code_count, 0)
-    index = 0
+    # Pre-allocate with exact size
+    data = Array(Int32).new(total_code_count)
 
+    # Interleave data blocks
     max_dc_count.times do |i|
       rs_blocks.size.times do |r|
         if i < dcdata[r].size
-          data[index] = dcdata[r][i]
-          index += 1
+          data << dcdata[r][i]
         end
       end
     end
 
+    # Interleave error correction blocks
     max_ec_count.times do |i|
       rs_blocks.size.times do |r|
         if i < ecdata[r].size
-          data[index] = ecdata[r][i]
-          index += 1
+          data << ecdata[r][i]
         end
       end
     end
